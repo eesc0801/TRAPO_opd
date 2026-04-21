@@ -120,6 +120,9 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             )
 
         # every rank download its own checkpoint
+        local_model_path = None
+        local_optim_path = None
+        local_extra_state_path = None
         state_dict_cfg = (
             ShardedStateDictConfig(offload_to_cpu=True if is_cuda_available else False)
             if self.should_load_model
@@ -164,9 +167,9 @@ class FSDPCheckpointManager(BaseCheckpointManager):
 
         if self.rank == 0 and del_local_after_load:
             try:
-                os.remove(local_model_path) if is_non_local(local_model_path) else None
-                os.remove(local_optim_path) if is_non_local(local_optim_path) else None
-                os.remove(local_extra_state_path) if is_non_local(local_extra_state_path) else None
+                os.remove(local_model_path) if local_model_path and is_non_local(local_model_path) else None
+                os.remove(local_optim_path) if local_optim_path and is_non_local(local_optim_path) else None
+                os.remove(local_extra_state_path) if local_extra_state_path and is_non_local(local_extra_state_path) else None
             except Exception as e:
                 log_with_rank(
                     f"remove local resume ckpt file after loading failed, exception {e} will be ignored",

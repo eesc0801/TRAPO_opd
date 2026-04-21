@@ -45,6 +45,72 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+def _compute_auxiliary_kl_loss(
+    *,
+    prefix: str,
+    log_prob: torch.Tensor,
+    old_log_prob: torch.Tensor,
+    response_mask: torch.Tensor,
+    policy_loss_fn,
+    policy_loss_config,
+    rollout_is_weights,
+    loss_agg_mode: str,
+    loss_mode: str,
+    teacher_log_probs: torch.Tensor,
+    sample_mask: torch.Tensor | None = None,
+    use_policy_gradient: bool = False,
+    loss_max_clamp=None,
+):
+    metrics = {}
+
+    if teacher_log_probs is None:
+        return None, metrics
+
+    if teacher_log_probs.dim() == 3 and teacher_log_probs.shape[-1] == 1:
+        teacher_log_probs = teacher_log_probs.squeeze(-1)
+
+    token_mask = response_mask.to(torch.bool)
+    if sample_mask is not None:
+        sample_mask = sample_mask.to(torch.bool).view(-1)
+        token_mask = token_mask & sample_mask.unsqueeze(1)
+        metrics[f"{prefix}/samples"] = int(sample_mask.sum().item())
+    metrics[f"{prefix}/tokens"] = int(token_mask.sum().item())
+
+    if not token_mask.any():
+        return None, metrics
+
+    aux_losses = kl_penalty(logprob=log_prob, ref_logprob=teacher_log_probs, kl_penalty=loss_mode)
+    if loss_max_clamp is not None:
+        aux_losses = aux_losses.clamp(min=-loss_max_clamp, max=loss_max_clamp)
+
+    if use_policy_gradient:
+        aux_loss, aux_pg_metrics = policy_loss_fn(
+            old_log_prob=old_log_prob,
+            log_prob=log_prob,
+            advantages=-aux_losses.detach(),
+            response_mask=token_mask,
+            loss_agg_mode=loss_agg_mode,
+            config=policy_loss_config,
+            rollout_is_weights=rollout_is_weights,
+        )
+        metrics[f"{prefix}/pg_loss"] = aux_loss.detach().item()
+        if "actor/pg_clipfrac" in aux_pg_metrics:
+            metrics[f"{prefix}/pg_clipfrac"] = aux_pg_metrics["actor/pg_clipfrac"].detach().item()
+        if "actor/ppo_kl" in aux_pg_metrics:
+            metrics[f"{prefix}/ppo_kl"] = aux_pg_metrics["actor/ppo_kl"].detach().item()
+    else:
+        aux_loss = agg_loss(
+            loss_mat=aux_losses,
+            loss_mask=token_mask,
+            loss_agg_mode=loss_agg_mode,
+        )
+
+    masked_losses = aux_losses[token_mask]
+    metrics[f"{prefix}/loss_mean"] = masked_losses.mean().detach().item()
+    metrics[f"{prefix}/loss_abs_mean"] = masked_losses.abs().mean().detach().item()
+    return aux_loss, metrics
+
+
 class DataParallelPPOActor(BasePPOActor):
     """FSDP DataParallel PPO Actor or Ref worker
 
@@ -569,6 +635,12 @@ class DataParallelPPOActor(BasePPOActor):
         # Weights are computed centrally in trainer and added to batch when algorithm.rollout_is=True
         if "rollout_is_weights" in data.batch.keys():
             select_keys.append("rollout_is_weights")
+        if "teacher_log_probs" in data.batch.keys():
+            select_keys.append("teacher_log_probs")
+        if "teacher_response_logprobs" in data.batch.keys():
+            select_keys.append("teacher_response_logprobs")
+        if "self_teacher_distill_mask" in data.batch.keys():
+            select_keys.append("self_teacher_distill_mask")
 
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
         non_tensor_select_keys = ["multi_modal_inputs"] if has_multi_modal_inputs else []
@@ -674,6 +746,51 @@ class DataParallelPPOActor(BasePPOActor):
                         policy_loss = policy_loss + kl_loss * self.config.kl_loss_coef
                         micro_batch_metrics["actor/kl_loss"] = kl_loss.detach().item() * loss_scale_factor
                         micro_batch_metrics["actor/kl_coef"] = self.config.kl_loss_coef
+
+                    distillation_cfg = micro_batch.meta_info.get("distillation", None)
+                    if distillation_cfg and distillation_cfg.get("enabled", False):
+                        distillation_loss, distillation_metrics = _compute_auxiliary_kl_loss(
+                            prefix="distillation",
+                            log_prob=log_prob,
+                            old_log_prob=old_log_prob,
+                            response_mask=response_mask,
+                            policy_loss_fn=policy_loss_fn,
+                            policy_loss_config=self.config,
+                            rollout_is_weights=rollout_is_weights,
+                            loss_agg_mode=loss_agg_mode,
+                            loss_mode=distillation_cfg.get("loss_mode", "k1"),
+                            teacher_log_probs=model_inputs.get("teacher_log_probs"),
+                            use_policy_gradient=distillation_cfg.get("use_policy_gradient", False),
+                            loss_max_clamp=distillation_cfg.get("loss_max_clamp", None),
+                        )
+                        if distillation_loss is not None:
+                            if not distillation_cfg.get("use_task_rewards", True):
+                                policy_loss = torch.zeros_like(policy_loss)
+                            policy_loss = policy_loss + distillation_cfg.get("coef", 1.0) * distillation_loss
+                            micro_batch_metrics["distillation/coef"] = distillation_cfg.get("coef", 1.0)
+                        micro_batch_metrics.update(distillation_metrics)
+
+                    self_teacher_cfg = micro_batch.meta_info.get("self_teacher_distill", None)
+                    if self_teacher_cfg and self_teacher_cfg.get("enabled", False):
+                        self_teacher_loss, self_teacher_metrics = _compute_auxiliary_kl_loss(
+                            prefix="self_teacher",
+                            log_prob=log_prob,
+                            old_log_prob=old_log_prob,
+                            response_mask=response_mask,
+                            policy_loss_fn=policy_loss_fn,
+                            policy_loss_config=self.config,
+                            rollout_is_weights=rollout_is_weights,
+                            loss_agg_mode=loss_agg_mode,
+                            loss_mode=self_teacher_cfg.get("kl_penalty", "k1"),
+                            teacher_log_probs=model_inputs.get("teacher_response_logprobs"),
+                            sample_mask=model_inputs.get("self_teacher_distill_mask"),
+                            use_policy_gradient=False,
+                            loss_max_clamp=self_teacher_cfg.get("loss_max_clamp", None),
+                        )
+                        if self_teacher_loss is not None:
+                            policy_loss = policy_loss + self_teacher_cfg.get("coef", 1.0) * self_teacher_loss
+                            micro_batch_metrics["self_teacher/coef"] = self_teacher_cfg.get("coef", 1.0)
+                        micro_batch_metrics.update(self_teacher_metrics)
 
                     if self.config.use_dynamic_bsz:
                         # relative to the dynamic bsz

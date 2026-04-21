@@ -24,6 +24,7 @@ from pprint import pprint
 
 import numpy as np
 import torch
+from tensordict import TensorDict
 from tqdm import tqdm
 
 from verl import DataProto
@@ -62,6 +63,25 @@ import random
 from collections import Counter
 import ray
 from verl.experimental.dataset.sampler import AbstractCurriculumSampler
+
+
+TEACHER_POLICY_ROLE = "teacher_policy"
+
+
+def _should_sync_teacher_with_student(config) -> bool:
+    distillation_config = config.get("distillation", None)
+    if not distillation_config or not distillation_config.get("enabled", False):
+        return False
+    teacher_model_config = distillation_config.get("teacher_model", {})
+    return bool(teacher_model_config.get("sync_with_student", False))
+
+
+def _should_use_ema_teacher(config) -> bool:
+    distillation_config = config.get("distillation", None)
+    if not distillation_config or not distillation_config.get("enabled", False):
+        return False
+    teacher_model_config = distillation_config.get("teacher_model", {})
+    return bool(teacher_model_config.get("use_ema_teacher", False))
 
 
 
@@ -108,6 +128,192 @@ class RaySemiTrainer(RayPPOTrainer):
         self.best_score = -100.0
 
         self.resume_from_epoch = 0
+
+        self.trusted_response_text = {}
+        self.trusted_response_history = defaultdict(list)
+        self.trusted_response_ids = {}
+        self.trusted_response_id_history = defaultdict(list)
+
+        self.self_teacher_reference_prefix_ids = self.tokenizer.encode(
+            "\n\n[Reference solution]\n", add_special_tokens=False
+        )
+        self.self_teacher_student_prefix_ids = self.tokenizer.encode(
+            "\n\n[Student solution]\n", add_special_tokens=False
+        )
+        distillation_config = self.config.get("distillation", None)
+        self.use_distillation = bool(distillation_config and distillation_config.get("enabled", False))
+        self.sync_teacher_with_student = _should_sync_teacher_with_student(self.config)
+        self.use_ema_teacher = _should_use_ema_teacher(self.config)
+        if self.use_ema_teacher and not self.sync_teacher_with_student:
+            raise NotImplementedError("EMA teacher currently requires distillation.teacher_model.sync_with_student=True")
+        teacher_model_config = distillation_config.get("teacher_model", {}) if distillation_config else {}
+        self.ema_teacher_decay = float(teacher_model_config.get("ema_decay", 0.999))
+        self.ema_teacher_update_interval = int(teacher_model_config.get("ema_update_interval", 1))
+        self.ema_teacher_resume_status = "disabled"
+        if self.use_ema_teacher and self.ema_teacher_update_interval <= 0:
+            raise ValueError("distillation.teacher_model.ema_update_interval must be greater than 0")
+        if self.use_distillation and not self.sync_teacher_with_student:
+            teacher_model_path = distillation_config.get("teacher_model", {}).get("model_path", None)
+            if teacher_model_path is None:
+                raise ValueError("config.distillation.teacher_model.model_path must be set when distillation is enabled")
+        self.teacher_policy_wg = None
+
+    def _get_distillation_runtime_config(self):
+        if not self.use_distillation:
+            return None
+
+        distillation_loss_config = self.config.distillation.get("distillation_loss", {})
+        loss_mode = distillation_loss_config.get("loss_mode", "k1")
+        use_task_rewards = bool(distillation_loss_config.get("use_task_rewards", True))
+        supported_loss_modes = {"kl", "k1", "abs", "mse", "k2", "low_var_kl", "k3"}
+        if loss_mode not in supported_loss_modes:
+            raise NotImplementedError(
+                f"Distillation loss mode '{loss_mode}' is not supported in the Weakly_Supervised trainer. "
+                f"Supported modes: {sorted(supported_loss_modes)}"
+            )
+
+        return {
+            "enabled": True,
+            "loss_mode": loss_mode,
+            "use_task_rewards": use_task_rewards,
+            "coef": float(distillation_loss_config.get("distillation_loss_coef", 1.0)) if use_task_rewards else 1.0,
+            "use_policy_gradient": bool(distillation_loss_config.get("use_policy_gradient", True)),
+            "loss_max_clamp": distillation_loss_config.get("loss_max_clamp", None),
+        }
+
+    def _get_self_teacher_runtime_config(self):
+        self_teacher_config = self.config.trainer.get("self_teacher_distill", {})
+        if not self_teacher_config or not self_teacher_config.get("enabled", False):
+            return None
+
+        return {
+            "enabled": True,
+            "coef": float(self_teacher_config.get("coef", 1.0)),
+            "kl_penalty": self_teacher_config.get("kl_penalty", "k1"),
+            "loss_max_clamp": self_teacher_config.get("loss_max_clamp", None),
+        }
+
+    def init_workers(self):
+        if not self.use_distillation:
+            return super().init_workers()
+
+        from omegaconf import OmegaConf, open_dict
+
+        from verl.single_controller.ray.base import RayClassWithInitArgs, create_colocated_worker_cls
+        from verl.utils.config import omega_conf_to_dataclass
+        from verl.trainer.ppo.ray_trainer import Role
+
+        self.resource_pool_manager.create_resource_pool()
+
+        self.resource_pool_to_cls = {pool: {} for pool in self.resource_pool_manager.resource_pool_dict.values()}
+
+        if not self.hybrid_engine:
+            raise NotImplementedError
+
+        actor_resource_pool = self.resource_pool_manager.get_resource_pool(Role.ActorRollout)
+        actor_rollout_worker_cfg = OmegaConf.create(
+            OmegaConf.to_container(self.config.actor_rollout_ref, resolve=False)
+        )
+        if self.use_distillation:
+            with open_dict(actor_rollout_worker_cfg):
+                actor_rollout_worker_cfg.distillation = OmegaConf.create(
+                    OmegaConf.to_container(self.config.distillation, resolve=False)
+                )
+
+        actor_rollout_cls = RayClassWithInitArgs(
+            cls=self.role_worker_mapping[Role.ActorRollout],
+            config=actor_rollout_worker_cfg,
+            role=str(Role.ActorRollout),
+        )
+        self.resource_pool_to_cls[actor_resource_pool][str(Role.ActorRollout)] = actor_rollout_cls
+
+        if self.use_critic:
+            critic_resource_pool = self.resource_pool_manager.get_resource_pool(Role.Critic)
+            critic_cfg = omega_conf_to_dataclass(self.config.critic)
+            critic_cls = RayClassWithInitArgs(cls=self.role_worker_mapping[Role.Critic], config=critic_cfg)
+            self.resource_pool_to_cls[critic_resource_pool][str(Role.Critic)] = critic_cls
+
+        if self.use_reference_policy:
+            ref_resource_pool = self.resource_pool_manager.get_resource_pool(Role.RefPolicy)
+            ref_policy_cls = RayClassWithInitArgs(
+                self.role_worker_mapping[Role.RefPolicy],
+                config=self.config.actor_rollout_ref,
+                role=str(Role.RefPolicy),
+            )
+            self.resource_pool_to_cls[ref_resource_pool][str(Role.RefPolicy)] = ref_policy_cls
+
+        if self.use_rm:
+            rm_resource_pool = self.resource_pool_manager.get_resource_pool(Role.RewardModel)
+            rm_cls = RayClassWithInitArgs(self.role_worker_mapping[Role.RewardModel], config=self.config.reward_model)
+            self.resource_pool_to_cls[rm_resource_pool][str(Role.RewardModel)] = rm_cls
+
+        if not self.sync_teacher_with_student:
+            teacher_model_path = self.config.distillation.teacher_model.model_path
+            teacher_worker_cfg = OmegaConf.create(OmegaConf.to_container(self.config.actor_rollout_ref, resolve=False))
+            with open_dict(teacher_worker_cfg.ref):
+                teacher_worker_cfg.ref.model = OmegaConf.create({"path": teacher_model_path})
+            teacher_resource_pool = self.resource_pool_manager.get_resource_pool(TEACHER_POLICY_ROLE)
+            teacher_policy_cls = RayClassWithInitArgs(
+                cls=self.role_worker_mapping[TEACHER_POLICY_ROLE],
+                config=teacher_worker_cfg,
+                role=str(Role.RefPolicy),
+            )
+            self.resource_pool_to_cls[teacher_resource_pool][TEACHER_POLICY_ROLE] = teacher_policy_cls
+
+        all_wg = {}
+        wg_kwargs = {}
+        if OmegaConf.select(self.config.trainer, "ray_wait_register_center_timeout") is not None:
+            wg_kwargs["ray_wait_register_center_timeout"] = self.config.trainer.ray_wait_register_center_timeout
+        if OmegaConf.select(self.config.global_profiler, "steps") is not None:
+            wg_kwargs["profile_steps"] = OmegaConf.select(self.config.global_profiler, "steps")
+            if OmegaConf.select(self.config.global_profiler, "tool") == "nsys":
+                assert (
+                    OmegaConf.select(self.config.global_profiler.global_tool_config.nsys, "worker_nsight_options")
+                    is not None
+                ), "worker_nsight_options must be set when using nsys with profile_steps"
+                wg_kwargs["worker_nsight_options"] = OmegaConf.to_container(
+                    OmegaConf.select(self.config.global_profiler.global_tool_config.nsys, "worker_nsight_options")
+                )
+        wg_kwargs["device_name"] = self.device_name
+
+        for resource_pool, class_dict in self.resource_pool_to_cls.items():
+            worker_dict_cls = create_colocated_worker_cls(class_dict=class_dict)
+            wg_dict = self.ray_worker_group_cls(
+                resource_pool=resource_pool,
+                ray_cls_with_init=worker_dict_cls,
+                **wg_kwargs,
+            )
+            spawn_wg = wg_dict.spawn(prefix_set=class_dict.keys())
+            all_wg.update(spawn_wg)
+
+        if self.use_critic:
+            self.critic_wg = all_wg[str(Role.Critic)]
+            self.critic_wg.init_model()
+
+        if self.use_reference_policy and not self.ref_in_actor:
+            self.ref_policy_wg = all_wg[str(Role.RefPolicy)]
+            self.ref_policy_wg.init_model()
+
+        self.rm_wg = None
+        if self.use_rm:
+            self.rm_wg = all_wg[str(Role.RewardModel)]
+            self.rm_wg.init_model()
+
+        if not self.sync_teacher_with_student:
+            self.teacher_policy_wg = all_wg[TEACHER_POLICY_ROLE]
+            self.teacher_policy_wg.init_model()
+
+        self.actor_rollout_wg = all_wg[str(Role.ActorRollout)]
+        self.actor_rollout_wg.init_model()
+
+        self.async_rollout_mode = False
+        if self.config.actor_rollout_ref.rollout.mode == "async":
+            from verl.experimental.agent_loop import AgentLoopManager
+
+            self.async_rollout_mode = True
+            self.async_rollout_manager = AgentLoopManager(
+                config=self.config, worker_group=self.actor_rollout_wg, rm_wg=self.rm_wg
+            )
 
 
 
@@ -305,6 +511,10 @@ class RaySemiTrainer(RayPPOTrainer):
             'unlabel_passrate_list': self.unlabel_passrate_list,
             'real_unlabel_passrate_list': self.real_unlabel_passrate_list,
             'ref_passrate_list': self.ref_passrate_list,
+            'trusted_response_text': self.trusted_response_text,
+            'trusted_response_history': dict(self.trusted_response_history),
+            'trusted_response_ids': self.trusted_response_ids,
+            'trusted_response_id_history': dict(self.trusted_response_id_history),
 
             'best_score': self.best_score,
 
@@ -340,6 +550,10 @@ class RaySemiTrainer(RayPPOTrainer):
         self.unlabel_passrate_list = trainer_state.get('unlabel_passrate_list', {})
         self.real_unlabel_passrate_list = trainer_state.get('real_unlabel_passrate_list', {})
         self.ref_passrate_list = trainer_state.get('ref_passrate_list', {})
+        self.trusted_response_text = trainer_state.get('trusted_response_text', {})
+        self.trusted_response_history = defaultdict(list, trainer_state.get('trusted_response_history', {}))
+        self.trusted_response_ids = trainer_state.get('trusted_response_ids', {})
+        self.trusted_response_id_history = defaultdict(list, trainer_state.get('trusted_response_id_history', {}))
 
         # compute min lengths
         label_min_len = min(t.size(0) for t in self.label_passrate_list.values())
@@ -436,6 +650,8 @@ class RaySemiTrainer(RayPPOTrainer):
             f.write(str(self.global_steps))
 
     def _load_checkpoint(self):
+        if self.use_ema_teacher:
+            self.ema_teacher_resume_status = "initialized"
         if self.config.trainer.resume_mode == "disable":
             # NOTE: while there is no checkpoint to load, we still need to offload the model and optimizer to CPU
             self.actor_rollout_wg.load_checkpoint(None)
@@ -476,6 +692,11 @@ class RaySemiTrainer(RayPPOTrainer):
 
         actor_path = os.path.join(global_step_folder, "actor")
         critic_path = os.path.join(global_step_folder, str(Role.Critic))
+        if self.use_ema_teacher:
+            ema_teacher_path = os.path.join(actor_path, "ema_teacher")
+            self.ema_teacher_resume_status = (
+                "restored" if os.path.isdir(ema_teacher_path) and any(os.scandir(ema_teacher_path)) else "initialized"
+            )
         # load actor
         self.actor_rollout_wg.load_checkpoint(
             actor_path, del_local_after_load=self.config.trainer.del_local_ckpt_after_load
@@ -564,6 +785,167 @@ class RaySemiTrainer(RayPPOTrainer):
 
 
 
+    def _safe_answer_match(self, parsed_answer, target_answer):
+        if target_answer in (None, "__NoMajorityAnswer__"):
+            return False
+
+        try:
+            if isinstance(target_answer, str):
+                target_answer = parse(target_answer)
+        except Exception:
+            pass
+
+        try:
+            return verify(parsed_answer, target_answer)
+        except Exception:
+            pass
+
+        try:
+            return parsed_answer[1] == target_answer
+        except Exception:
+            return False
+
+    def _select_matching_response(self, responses, predict_answers, target_answer):
+        for response, parsed_answer in zip(responses, predict_answers, strict=False):
+            if self._safe_answer_match(parsed_answer, target_answer):
+                return response
+        return None
+
+    def _select_matching_response_idx(self, predict_answers, target_answer):
+        for idx, parsed_answer in enumerate(predict_answers):
+            if self._safe_answer_match(parsed_answer, target_answer):
+                return idx
+        return None
+
+    def _cache_trusted_response(self, prompt_index, response_text, response_ids):
+        self.trusted_response_text[prompt_index] = response_text
+        self.trusted_response_history[prompt_index].append(response_text)
+        self.trusted_response_ids[prompt_index] = list(response_ids)
+        self.trusted_response_id_history[prompt_index].append(list(response_ids))
+
+    def _build_self_teacher_batch(self, batch: DataProto):
+        self_teacher_config = self.config.trainer.get("self_teacher_distill", {})
+        if not self_teacher_config or not self_teacher_config.get("enabled", False):
+            return None, None
+
+        prompt_width = batch.batch["prompts"].shape[1]
+        response_width = batch.batch["responses"].shape[1]
+        max_prompt_length = int(self.config.data.max_prompt_length)
+        pad_token_id = self.tokenizer.pad_token_id
+        if pad_token_id is None:
+            pad_token_id = self.tokenizer.eos_token_id
+
+        teacher_prompt_token_lists = []
+        distill_mask = []
+
+        for i in range(len(batch)):
+            item = batch[i]
+            extra_info = item.non_tensor_batch.get("extra_info", {})
+            prompt_index = extra_info.get("index")
+            trusted_response_ids = self.trusted_response_ids.get(prompt_index)
+
+            prompt_attention = batch.batch["attention_mask"][i, :prompt_width]
+            valid_prompt_length = int(prompt_attention.sum().item())
+            if valid_prompt_length <= 0:
+                prompt_token_ids = []
+            else:
+                prompt_token_ids = batch.batch["prompts"][i, -valid_prompt_length:].tolist()
+
+            teacher_prompt_ids = prompt_token_ids
+            use_distill = trusted_response_ids is not None
+            if use_distill:
+                teacher_prompt_ids = (
+                    prompt_token_ids
+                    + self.self_teacher_reference_prefix_ids
+                    + trusted_response_ids
+                    + self.self_teacher_student_prefix_ids
+                )
+                if len(teacher_prompt_ids) > max_prompt_length:
+                    use_distill = False
+                    teacher_prompt_ids = prompt_token_ids
+
+            teacher_prompt_token_lists.append(teacher_prompt_ids)
+            distill_mask.append(1 if use_distill else 0)
+
+        distill_mask_tensor = torch.tensor(distill_mask, dtype=torch.float32)
+        if int(distill_mask_tensor.sum().item()) == 0:
+            return None, distill_mask_tensor
+
+        max_teacher_prompt_width = max(len(token_ids) for token_ids in teacher_prompt_token_lists)
+        position_template = batch.batch.get("position_ids", None)
+        if position_template is not None and position_template.dim() != 2:
+            raise NotImplementedError("self-teacher prompt augmentation currently supports text-only 2D position_ids")
+
+        prompts = []
+        responses = []
+        input_ids = []
+        attention_masks = []
+        position_ids = []
+
+        for i, teacher_prompt_ids in enumerate(teacher_prompt_token_lists):
+            prompt_len = len(teacher_prompt_ids)
+            left_pad = max_teacher_prompt_width - prompt_len
+            prompt_tensor = torch.full(
+                (max_teacher_prompt_width,),
+                fill_value=pad_token_id,
+                dtype=batch.batch["prompts"].dtype,
+            )
+            if prompt_len > 0:
+                prompt_tensor[left_pad:] = torch.tensor(teacher_prompt_ids, dtype=batch.batch["prompts"].dtype)
+
+            response_tensor = batch.batch["responses"][i].clone()
+            valid_response_length = int(batch.batch["attention_mask"][i, prompt_width:].sum().item())
+
+            input_tensor = torch.cat([prompt_tensor, response_tensor], dim=0)
+            attention_tensor = torch.zeros(max_teacher_prompt_width + response_width, dtype=batch.batch["attention_mask"].dtype)
+            if prompt_len > 0:
+                attention_tensor[left_pad : left_pad + prompt_len] = 1
+            if valid_response_length > 0:
+                attention_tensor[max_teacher_prompt_width : max_teacher_prompt_width + valid_response_length] = 1
+
+            position_tensor = torch.zeros(max_teacher_prompt_width + response_width, dtype=batch.batch["position_ids"].dtype)
+            valid_total = prompt_len + valid_response_length
+            if valid_total > 0:
+                position_tensor[left_pad : left_pad + valid_total] = torch.arange(valid_total, dtype=position_tensor.dtype)
+
+            prompts.append(prompt_tensor)
+            responses.append(response_tensor)
+            input_ids.append(input_tensor)
+            attention_masks.append(attention_tensor)
+            position_ids.append(position_tensor)
+
+        teacher_batch = DataProto(
+            batch=TensorDict(
+                {
+                    "prompts": torch.stack(prompts, dim=0),
+                    "responses": torch.stack(responses, dim=0),
+                    "input_ids": torch.stack(input_ids, dim=0),
+                    "attention_mask": torch.stack(attention_masks, dim=0),
+                    "position_ids": torch.stack(position_ids, dim=0),
+                },
+                batch_size=len(batch),
+            )
+        )
+        teacher_batch.meta_info = dict(batch.meta_info)
+        return teacher_batch, distill_mask_tensor
+
+    def _maybe_attach_self_teacher_targets(self, batch: DataProto, metrics: dict, timing_raw: dict):
+        teacher_batch, distill_mask = self._build_self_teacher_batch(batch)
+        if distill_mask is None:
+            return batch
+
+        metrics["self_teacher/candidate_samples"] = int(distill_mask.sum().item())
+        if teacher_batch is None:
+            batch.batch["self_teacher_distill_mask"] = distill_mask
+            return batch
+
+        with marked_timer("self_teacher", timing_raw, color="cyan"):
+            teacher_log_prob = self.actor_rollout_wg.compute_log_prob(teacher_batch)
+        batch.batch["teacher_response_logprobs"] = teacher_log_prob.batch["old_log_probs"]
+        batch.batch["self_teacher_distill_mask"] = distill_mask
+        return batch
+
+
     def _generate_pseudo_labels_and_update_passrate(self, data: DataProto, epoch):
         """Get passrate of each samples"""
         uid2idx = defaultdict(list)
@@ -584,6 +966,7 @@ class RaySemiTrainer(RayPPOTrainer):
             prompt_index = extra_info['index'] 
             is_labeled = extra_info["labeled"]
             responses = []
+            response_token_ids_list = []
 
             for idx in indices:
                 data_item = data[idx]
@@ -597,6 +980,7 @@ class RaySemiTrainer(RayPPOTrainer):
                 
                 response_str = self.tokenizer.decode(valid_response_ids, skip_special_tokens=True)
                 responses.append(response_str)
+                response_token_ids_list.append(valid_response_ids.tolist())
 
             predict_answers = list(map(parse, responses))
             # rollout_n = self.config.actor_rollout_ref.rollout.n
@@ -650,6 +1034,22 @@ class RaySemiTrainer(RayPPOTrainer):
                     ], dim=0)   
                 ma_is_right = verify(ground_truth, majority_answer)
                 self.sample_is_right[prompt_index] = ma_is_right
+
+                trusted_response = None
+                trusted_response_ids = None
+                if real_scores:
+                    best_idx = int(np.argmax(real_scores))
+                    if real_scores[best_idx] > 0:
+                        trusted_response = responses[best_idx]
+                        trusted_response_ids = response_token_ids_list[best_idx]
+                if trusted_response is None:
+                    match_idx = self._select_matching_response_idx(predict_answers, ground_truth)
+                    if match_idx is not None:
+                        trusted_response = responses[match_idx]
+                        trusted_response_ids = response_token_ids_list[match_idx]
+                if trusted_response is not None and trusted_response_ids is not None:
+                    self._cache_trusted_response(prompt_index, trusted_response, trusted_response_ids)
+
                 for i, idx in enumerate(indices):
                     data[idx].non_tensor_batch["extra_info"]['majority_passrate'] = real_passrate.item() # [0.0, 1.0] # watch out!
                     data[idx].non_tensor_batch["extra_info"]['real_passrate'] = real_passrate.item() # [0.0, 1.0]
@@ -696,6 +1096,17 @@ class RaySemiTrainer(RayPPOTrainer):
                     self.unlabel_passrate_list[prompt_index] = torch.cat([
                         self.unlabel_passrate_list[prompt_index], majority_passrate
                     ], dim=0)  
+
+                min_passrate = float(self.config.trainer.get("self_teacher_distill", {}).get("min_passrate", 0.5))
+                trusted_response = None
+                trusted_response_ids = None
+                if count_freq[max_count] == 1 and majority_passrate.item() >= min_passrate:
+                    match_idx = self._select_matching_response_idx(predict_answers, majority_answer)
+                    if match_idx is not None:
+                        trusted_response = responses[match_idx]
+                        trusted_response_ids = response_token_ids_list[match_idx]
+                if trusted_response is not None and trusted_response_ids is not None:
+                    self._cache_trusted_response(prompt_index, trusted_response, trusted_response_ids)
 
                 ma_is_right = verify(ground_truth, majority_answer)
                 self.sample_is_right[prompt_index] = ma_is_right
@@ -980,6 +1391,22 @@ class RaySemiTrainer(RayPPOTrainer):
 
         # load checkpoint before doing anything
         self._load_checkpoint()
+        if self.use_distillation and self.use_ema_teacher:
+            logger.log(
+                data={
+                    "distillation/teacher_mode_ema": 1.0,
+                    "distillation/teacher_sync_with_student": 1.0,
+                    "distillation/ema_decay": self.ema_teacher_decay,
+                    "distillation/ema_update_interval": float(self.ema_teacher_update_interval),
+                    "distillation/ema_teacher_restored_from_checkpoint": float(
+                        self.ema_teacher_resume_status == "restored"
+                    ),
+                    "distillation/ema_teacher_initialized_from_student": float(
+                        self.ema_teacher_resume_status != "restored"
+                    ),
+                },
+                step=self.global_steps,
+            )
 
         # perform validation before training
         # currently, we only support validation using the reward_function.
@@ -1200,8 +1627,43 @@ class RaySemiTrainer(RayPPOTrainer):
 
                     assert "old_log_probs" in batch.batch, f'"old_log_prob" not in {batch.batch.keys()=}'
 
+                    if self.config.trainer.get("self_teacher_distill", {}).get("enabled", False) and epoch >= self.config.trainer.warm_up:
+                        batch = self._maybe_attach_self_teacher_targets(batch, metrics, timing_raw)
 
-                    
+                    if self.use_distillation:
+                        metrics["distillation/source_ema_teacher"] = 0.0
+                        metrics["distillation/source_student_snapshot"] = 0.0
+                        metrics["distillation/source_external_teacher"] = 0.0
+                        if self.sync_teacher_with_student:
+                            metrics["distillation/teacher_sync_with_student"] = 1.0
+                            if self.use_ema_teacher:
+                                with marked_timer("teacher", timing_raw, color="cyan"):
+                                    teacher_log_prob = self.actor_rollout_wg.compute_ema_teacher_log_prob(batch)
+                                teacher_log_prob = teacher_log_prob.rename(
+                                    old_keys="ref_log_prob", new_keys="teacher_log_probs"
+                                )
+                                batch = batch.union(teacher_log_prob)
+                                metrics["distillation/source_ema_teacher"] = 1.0
+                                metrics["distillation/teacher_mode_ema"] = 1.0
+                                metrics["distillation/ema_update_interval"] = float(self.ema_teacher_update_interval)
+                                metrics["distillation/ema_teacher_restored_from_checkpoint"] = float(
+                                    self.ema_teacher_resume_status == "restored"
+                                )
+                                metrics["distillation/ema_teacher_initialized_from_student"] = float(
+                                    self.ema_teacher_resume_status != "restored"
+                                )
+                            else:
+                                batch.batch["teacher_log_probs"] = batch.batch["old_log_probs"].detach().clone()
+                                metrics["distillation/source_student_snapshot"] = 1.0
+                                metrics["distillation/teacher_mode_ema"] = 0.0
+                        else:
+                            with marked_timer("teacher", timing_raw, color="cyan"):
+                                teacher_log_prob = self.teacher_policy_wg.compute_ref_log_prob(batch)
+                            teacher_log_prob = teacher_log_prob.rename(old_keys="ref_log_prob", new_keys="teacher_log_probs")
+                            batch = batch.union(teacher_log_prob)
+                            metrics["distillation/source_external_teacher"] = 1.0
+                            metrics["distillation/teacher_sync_with_student"] = 0.0
+                            metrics["distillation/teacher_mode_ema"] = 0.0
 
                     if self.use_reference_policy:
                         # compute reference log_prob
@@ -1274,7 +1736,21 @@ class RaySemiTrainer(RayPPOTrainer):
                         # update actor
                         with marked_timer("update_actor", timing_raw, color="red"):
                             batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
+                            distillation_runtime_cfg = self._get_distillation_runtime_config()
+                            if distillation_runtime_cfg is not None:
+                                batch.meta_info["distillation"] = distillation_runtime_cfg
+                            self_teacher_runtime_cfg = self._get_self_teacher_runtime_config()
+                            if self_teacher_runtime_cfg is not None:
+                                batch.meta_info["self_teacher_distill"] = self_teacher_runtime_cfg
                             actor_output = self.actor_rollout_wg.update_actor(batch)
+                            if self.use_distillation and self.use_ema_teacher:
+                                if self.global_steps % self.ema_teacher_update_interval == 0:
+                                    self.actor_rollout_wg.update_ema_teacher(decay=self.ema_teacher_decay)
+                                    metrics["distillation/ema_teacher_updated"] = 1.0
+                                else:
+                                    metrics["distillation/ema_teacher_updated"] = 0.0
+                                metrics["distillation/ema_decay"] = self.ema_teacher_decay
+                                metrics["distillation/ema_update_interval"] = float(self.ema_teacher_update_interval)
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)
 
@@ -1379,5 +1855,3 @@ class RaySemiTrainer(RayPPOTrainer):
                 if hasattr(self.train_dataset, "on_batch_end"):
                     # The dataset may be changed after each training batch
                     self.train_dataset.on_batch_end(batch=batch)
-
-

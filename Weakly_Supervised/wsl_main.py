@@ -34,6 +34,17 @@ from verl.utils.import_utils import load_extern_type
 from .Research.Semi_RL.semi_ray_trainer import RaySemiTrainer
 
 
+TEACHER_POLICY_ROLE = "teacher_policy"
+
+
+def _should_sync_teacher_with_student(config) -> bool:
+    distillation_config = config.get("distillation", None)
+    if not distillation_config or not distillation_config.get("enabled", False):
+        return False
+    teacher_model_config = distillation_config.get("teacher_model", {})
+    return bool(teacher_model_config.get("sync_with_student", False))
+
+
 
 class WeakTrainerInterface:
     def __init__(self, config, **kwargs):
@@ -212,8 +223,26 @@ class TaskRunner:
             reward_pool = [config.reward_model.n_gpus_per_node] * config.reward_model.nnodes
             resource_pool_spec["reward_pool"] = reward_pool
 
+        distillation_config = config.get("distillation", None)
+        sync_teacher_with_student = _should_sync_teacher_with_student(config)
+        if distillation_config and distillation_config.get("enabled", False) and not sync_teacher_with_student:
+            teacher_model_config = distillation_config.get("teacher_model", {})
+            if teacher_model_config.get("enable_resource_pool", False):
+                if teacher_model_config.get("n_gpus_per_node", 0) <= 0:
+                    raise ValueError("config.distillation.teacher_model.n_gpus_per_node must be greater than 0")
+                if teacher_model_config.get("nnodes", 0) <= 0:
+                    raise ValueError("config.distillation.teacher_model.nnodes must be greater than 0")
+
+                teacher_pool = [teacher_model_config.n_gpus_per_node] * teacher_model_config.nnodes
+                resource_pool_spec["teacher_pool"] = teacher_pool
+
         self.mapping[Role.ActorRollout] = global_pool_id
         self.mapping[Role.Critic] = global_pool_id
+        if distillation_config and distillation_config.get("enabled", False) and not sync_teacher_with_student:
+            teacher_model_config = distillation_config.get("teacher_model", {})
+            self.mapping[TEACHER_POLICY_ROLE] = (
+                "teacher_pool" if teacher_model_config.get("enable_resource_pool", False) else global_pool_id
+            )
         from verl.trainer.ppo.ray_trainer import ResourcePoolManager
 
         resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=self.mapping)
@@ -253,6 +282,15 @@ class TaskRunner:
             self.role_worker_mapping[Role.RefPolicy] = ray.remote(ref_policy_cls)
             self.mapping[Role.RefPolicy] = "global_pool"
 
+    def add_teacher_policy_worker(self, config, ref_policy_cls):
+        """Add teacher policy worker if distillation is enabled."""
+        distillation_config = config.get("distillation", None)
+        if distillation_config and distillation_config.get("enabled", False) and not _should_sync_teacher_with_student(config):
+            teacher_model_path = distillation_config.get("teacher_model", {}).get("model_path", None)
+            if teacher_model_path is None:
+                raise ValueError("config.distillation.teacher_model.model_path must be set when distillation is enabled")
+            self.role_worker_mapping[TEACHER_POLICY_ROLE] = ray.remote(ref_policy_cls)
+
     def run(self, config):
         """Execute the main PPO training workflow.
 
@@ -287,6 +325,7 @@ class TaskRunner:
 
         # Add a reference policy worker if KL loss or KL reward is used.
         self.add_ref_policy_worker(config, actor_rollout_cls)
+        self.add_teacher_policy_worker(config, actor_rollout_cls)
 
         # validate config
         validate_config(

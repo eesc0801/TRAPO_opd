@@ -187,6 +187,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self._is_actor = self.role in ["actor", "actor_rollout", "actor_rollout_ref"]
         self._is_rollout = self.role in ["rollout", "actor_rollout", "actor_rollout_ref"]
         self._is_ref = self.role in ["ref", "actor_rollout_ref"]
+        self.use_ema_teacher = False
+        self.ema_teacher_module_fsdp = None
+        self.ema_teacher_policy = None
+        self.ema_teacher_checkpoint_manager = None
         self.use_orig_params = self.config.actor.fsdp_config.get("use_orig_params", False)
 
         # TODO(haibin.lin):
@@ -837,6 +841,34 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 self.config.ref.use_fused_kernels = use_fused_kernels
             self.ref_policy = DataParallelPPOActor(config=self.config.ref, actor_module=self.ref_module_fsdp)
 
+        distillation_teacher_cfg = self.config.get("distillation", {}).get("teacher_model", {})
+        self.use_ema_teacher = bool(distillation_teacher_cfg.get("sync_with_student", False)) and bool(
+            distillation_teacher_cfg.get("use_ema_teacher", False)
+        )
+        if self._is_actor and self.use_ema_teacher:
+            teacher_model_path = distillation_teacher_cfg.get("model_path", self.config.model.path)
+            local_path = copy_to_local(teacher_model_path, use_shm=use_shm)
+            self.ema_teacher_module_fsdp = self._build_model_optimizer(
+                model_path=local_path,
+                fsdp_config=omega_conf_to_dataclass(self.config.ref.fsdp_config),
+                optim_config=None,
+                override_model_config=override_model_config,
+                use_remove_padding=use_remove_padding,
+                use_fused_kernels=use_fused_kernels,
+                trust_remote_code=self.config.model.get("trust_remote_code", False),
+                use_liger=self.config.model.get("use_liger", False),
+                role="ref",
+            )[0]
+            self.ema_teacher_policy = DataParallelPPOActor(config=self.config.ref, actor_module=self.ema_teacher_module_fsdp)
+            ema_teacher_checkpoint_config = OmegaConf.create({"load_contents": ["model"], "save_contents": ["model"]})
+            self.ema_teacher_checkpoint_manager = FSDPCheckpointManager(
+                model=self.ema_teacher_module_fsdp,
+                optimizer=None,
+                lr_scheduler=None,
+                processing_class=self.processor if self.processor is not None else self.tokenizer,
+                checkpoint_config=ema_teacher_checkpoint_config,
+            )
+
         if self._is_actor:
             self.flops_counter = FlopsCounter(self.actor_model_config)
             self.checkpoint_manager = FSDPCheckpointManager(
@@ -859,6 +891,43 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 processing_class=self.processor if self.processor is not None else self.tokenizer,
                 checkpoint_config=checkpoint_contents,
             )
+
+    def _copy_or_ema_update_model(self, source_module, target_module, decay: float | None = None):
+        with torch.no_grad():
+            for target_param, source_param in zip(target_module.parameters(), source_module.parameters(), strict=True):
+                source_data = source_param.data.to(target_param.device)
+                if decay is None or not target_param.data.is_floating_point():
+                    target_param.data.copy_(source_data)
+                else:
+                    target_param.data.mul_(decay).add_(source_data, alpha=1.0 - decay)
+
+            for target_buffer, source_buffer in zip(target_module.buffers(), source_module.buffers(), strict=True):
+                target_buffer.data.copy_(source_buffer.data.to(target_buffer.device))
+
+    def _get_ema_teacher_checkpoint_path(self, local_path: str) -> str:
+        return os.path.join(local_path, "ema_teacher")
+
+    def _ema_teacher_checkpoint_exists(self, local_path: str) -> bool:
+        if not self.use_ema_teacher or self.ema_teacher_checkpoint_manager is None or local_path is None:
+            return False
+        ema_teacher_path = self._get_ema_teacher_checkpoint_path(local_path)
+        ema_model_path = os.path.join(
+            ema_teacher_path, f"model_world_size_{self.world_size}_rank_{self.rank}.pt"
+        )
+        return os.path.exists(ema_model_path)
+
+    def _initialize_ema_teacher_from_student(self):
+        assert self._is_actor and self.use_ema_teacher and self.ema_teacher_module_fsdp is not None
+        self._copy_or_ema_update_model(self.actor_module_fsdp, self.ema_teacher_module_fsdp, decay=None)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def init_ema_teacher(self):
+        self._initialize_ema_teacher_from_student()
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def update_ema_teacher(self, decay: float):
+        assert self._is_actor and self.use_ema_teacher and self.ema_teacher_module_fsdp is not None
+        self._copy_or_ema_update_model(self.actor_module_fsdp, self.ema_teacher_module_fsdp, decay=decay)
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     @DistProfiler.annotate(color="red", role="actor_update")
@@ -1077,6 +1146,31 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         return output
 
+    @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
+    @DistProfiler.annotate(color="teal", role="ema_teacher_compute_log_prob")
+    def compute_ema_teacher_log_prob(self, data: DataProto):
+        assert self._is_actor and self.use_ema_teacher and self.ema_teacher_policy is not None
+
+        micro_batch_size = self.config.ref.log_prob_micro_batch_size_per_gpu
+        data.meta_info["micro_batch_size"] = micro_batch_size
+        data.meta_info["temperature"] = self.config.rollout.temperature
+        data.meta_info["max_token_len"] = self.config.ref.log_prob_max_token_len_per_gpu
+        data.meta_info["use_dynamic_bsz"] = self.config.ref.log_prob_use_dynamic_bsz
+        with self.ulysses_sharding_manager:
+            data = data.to("cpu")
+            output, _ = self.ema_teacher_policy.compute_log_prob(data=data, calculate_entropy=False)
+            output = DataProto.from_dict(tensors={"ref_log_prob": output})
+
+        output = output.to("cpu")
+
+        if self.world_size > 1:
+            if fsdp_version(self.ema_teacher_policy.actor_module) == 1:
+                self.ema_teacher_policy.actor_module._handle.reshard(True)
+            elif fsdp_version(self.ema_teacher_policy.actor_module) == 2:
+                self.ema_teacher_policy.actor_module.reshard()
+
+        return output
+
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
         from verl.utils.logger import log_with_rank
@@ -1090,6 +1184,14 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.checkpoint_manager.save_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
         )
+        if self.use_ema_teacher and self.ema_teacher_checkpoint_manager is not None:
+            ema_teacher_local_path = self._get_ema_teacher_checkpoint_path(local_path)
+            self.ema_teacher_checkpoint_manager.save_checkpoint(
+                local_path=ema_teacher_local_path,
+                hdfs_path=None,
+                global_step=global_step,
+                max_ckpt_to_keep=None,
+            )
         dist.barrier()
 
         if self._is_lora and hasattr(getattr(self, "actor_module", self.actor_module_fsdp), "peft_config"):
@@ -1135,6 +1237,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         # No checkpoint to load, just offload the model and optimizer to CPU
         if local_path is None:
+            if self.use_ema_teacher:
+                self._initialize_ema_teacher_from_student()
             if self._is_offload_param:
                 offload_fsdp_model_to_cpu(self.actor_module_fsdp)
             if self._is_offload_optimizer:
@@ -1147,6 +1251,15 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.checkpoint_manager.load_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
         )
+        if self.use_ema_teacher:
+            if self._ema_teacher_checkpoint_exists(local_path):
+                self.ema_teacher_checkpoint_manager.load_checkpoint(
+                    local_path=self._get_ema_teacher_checkpoint_path(local_path),
+                    hdfs_path=None,
+                    del_local_after_load=del_local_after_load,
+                )
+            else:
+                self._initialize_ema_teacher_from_student()
 
         if self._is_offload_param:
             offload_fsdp_model_to_cpu(self.actor_module_fsdp)
